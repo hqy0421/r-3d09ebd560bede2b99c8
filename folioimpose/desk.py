@@ -8,7 +8,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .imposition import Stock, trim_fits
 from .job import Job
-from .manuscript import Page
+from .manuscript import Page, reorder_range
 from .output import export_job, preflight
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
@@ -54,16 +54,22 @@ class Workbench:
         ttk.Label(rail, text="Approved manuscript", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
         listing = ttk.Frame(rail)
         listing.pack(fill="both", expand=True)
-        self.pages = ttk.Treeview(listing, columns=("position", "title", "revision"), show="headings", selectmode="browse")
-        for column, label, width in (("position", "Page", 52), ("title", "Artwork", 188), ("revision", "Rev", 54)):
+        self.pages = ttk.Treeview(listing, columns=("position", "folio", "title", "revision", "page_id"),
+                                  show="headings", selectmode="browse")
+        for column, label, width in (
+            ("position", "Read", 46), ("folio", "Print", 46), ("title", "Artwork", 172),
+            ("revision", "Rev", 46), ("page_id", "ID", 62),
+        ):
             self.pages.heading(column, text=label)
-            self.pages.column(column, width=width, minwidth=40, stretch=column == "title")
+            self.pages.column(column, width=width, minwidth=38, stretch=column == "title")
         page_scroll = ttk.Scrollbar(listing, orient="vertical", command=self.pages.yview)
         self.pages.configure(yscrollcommand=page_scroll.set)
         self.pages.pack(side="left", fill="both", expand=True)
         page_scroll.pack(side="right", fill="y")
         self.pages.bind("<<TreeviewSelect>>", self.page_selected)
         ttk.Button(rail, text="Replace selected page", command=lambda: self.run(self.replace)).pack(fill="x", pady=(8, 0))
+        ttk.Button(rail, text="Reorder consecutive block…",
+                   command=lambda: self.run(self.reorder)).pack(fill="x", pady=(4, 0))
 
         ttk.Label(workspace, textvariable=self.caption, style="Title.TLabel").pack(anchor="w", pady=(0, 8))
         selectors = ttk.Frame(workspace)
@@ -142,6 +148,123 @@ class Workbench:
             self.dirty = True
             self.refresh()
             self.pages.selection_set(page.id)
+
+    def reorder(self):
+        self.require_current()
+        pages = self.job.pages
+        labels = [
+            f"{page.id}   {page.title}   (read {index + 1}, printed {self.job.printed_number(page.id)})"
+            for index, page in enumerate(pages)
+        ]
+        label_to_id = dict(zip(labels, (page.id for page in pages)))
+        id_to_label = dict(zip((page.id for page in pages), labels))
+        selected = self.pages.selection()
+        current_id = selected[0] if selected and selected[0] in id_to_label else pages[0].id
+        current_pos = next(i for i, page in enumerate(pages) if page.id == current_id)
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Reorder consecutive pages")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.resizable(True, True)
+        dialog.geometry("720x620")
+
+        form = ttk.Frame(dialog, padding=(14, 12))
+        form.pack(fill="x")
+        ttk.Label(form, text="Move the consecutive range named by logical page IDs. "
+                              "Group order and outside order are preserved.",
+                   wraplength=680, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        start_var = tk.StringVar(value=id_to_label[current_id])
+        end_var = tk.StringVar(value=id_to_label[current_id])
+        default_target_pos = current_pos + 1 if current_pos + 1 < len(pages) else max(0, current_pos - 1)
+        target_var = tk.StringVar(value=id_to_label[pages[default_target_pos].id])
+        anchor_var = tk.StringVar(value="after")
+        rows = (
+            ("Range starts at", start_var),
+            ("Range ends at", end_var),
+            ("Target page", target_var),
+        )
+        for row, (label, variable) in enumerate(rows, start=1):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+            box = ttk.Combobox(form, textvariable=variable, values=labels, state="readonly", width=64)
+            box.grid(row=row, column=1, sticky="ew", pady=3)
+        form.columnconfigure(1, weight=1)
+        anchor_frame = ttk.Frame(form)
+        anchor_frame.grid(row=4, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(form, text="Insert block").grid(row=4, column=0, sticky="w", padx=(0, 10), pady=3)
+        for value, text in (("before", "Before target"), ("after", "After target")):
+            ttk.Radiobutton(anchor_frame, text=text, variable=anchor_var, value=value).pack(side="left", padx=(0, 14))
+
+        ttk.Label(dialog, text="New reading order (preview)", padding=(14, 0)).pack(anchor="w")
+        preview = tk.Listbox(dialog, height=12, exportselection=False, font=("TkFixedFont", 9))
+        preview.pack(fill="both", expand=True, padx=14, pady=(4, 6))
+        preview_status = tk.StringVar()
+        ttk.Label(dialog, textvariable=preview_status, padding=(14, 0), wraplength=690,
+                  justify="left", foreground=BAND).pack(anchor="w")
+
+        def evaluate():
+            start_id = label_to_id.get(start_var.get())
+            end_id = label_to_id.get(end_var.get())
+            target_id = label_to_id.get(target_var.get())
+            try:
+                new_pages = reorder_range(
+                    self.job.pages, start_id, end_id, target_id, where=anchor_var.get()
+                )
+            except ValueError as exc:
+                preview.delete(0, "end")
+                preview.insert("end", f"Cannot apply this move: {exc}")
+                preview_status.set("The page order and all signed proofs stay unchanged.")
+                return None
+            lo = min(self.job.reading_position(start_id), self.job.reading_position(end_id)) - 1
+            hi = max(self.job.reading_position(start_id), self.job.reading_position(end_id)) - 1
+            block_ids = {page.id for page in self.job.pages[lo:hi + 1]}
+            preview.delete(0, "end")
+            for position, page in enumerate(new_pages, 1):
+                marker = ">>" if page.id in block_ids else "  "
+                preview.insert(
+                    "end",
+                    f"{marker} {position:2d}  {page.id:<4}  printed {self.job.printed_number(page.id):>2}   {page.title}",
+                )
+            preview_status.set(
+                f"Block of {hi - lo + 1} page(s) moves in one operation; "
+                "signatures whose plate positions change will require a new proof."
+            )
+            return new_pages
+
+        def refresh_preview(_=None):
+            evaluate()
+
+        for variable in (start_var, end_var, target_var, anchor_var):
+            variable.trace_add("write", lambda *_: refresh_preview())
+        evaluate()
+
+        buttons = ttk.Frame(dialog, padding=(14, 10))
+        buttons.pack(fill="x")
+
+        def apply_move():
+            start_id = label_to_id.get(start_var.get())
+            end_id = label_to_id.get(end_var.get())
+            target_id = label_to_id.get(target_var.get())
+            first_pos = min(self.job.reading_position(start_id),
+                            self.job.reading_position(end_id))
+            block_first = self.job.pages[first_pos - 1].id
+            try:
+                self.job.reorder_range(start_id, end_id, target_id, where=anchor_var.get())
+            except ValueError as exc:
+                messagebox.showerror("Reorder pages", str(exc), parent=dialog)
+                evaluate()
+                return
+            self.dirty = True
+            dialog.destroy()
+            self.refresh()
+            self.pages.selection_set(block_first)
+            self.pages.see(block_first)
+            self.page_selected(None)
+
+        ttk.Button(buttons, text="Apply reorder", command=apply_move).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
 
     def configure(self):
         self.require_current()
@@ -267,24 +390,30 @@ class Workbench:
     def refresh(self):
         self.root.title(f"FolioImpose   |   {self.job.name}{' *' if self.dirty else ''}")
         if self.archived:
-            archived_pages = [(slot.number, slot.page) for slot in self.archived.signature.slots if slot.page]
+            archived_pages = [
+                (slot.number, slot.folio, slot.page)
+                for slot in self.archived.signature.slots if slot.page is not None
+            ]
             display_pages = archived_pages
             allowed = (self.archived.signature.number,)
         else:
-            display_pages = list(enumerate(self.job.pages, 1))
+            display_pages = [
+                (position, self.job.printed_number(page.id), page)
+                for position, page in enumerate(self.job.pages, 1)
+            ]
             allowed = tuple(item.number for item in self.job.layout)
         self.signature_box.configure(values=allowed)
         if self.signature.get() not in allowed:
             self.signature.set(allowed[0])
         children = self.pages.get_children()
-        desired = tuple(page.id for _, page in display_pages)
+        desired = tuple(page.id for _, _, page in display_pages)
         if children != desired:
             if children:
                 self.pages.delete(*children)
             for page_id in desired:
                 self.pages.insert("", "end", iid=page_id)
-        for position, page in display_pages:
-            self.pages.item(page.id, values=(position, page.title, page.revision))
+        for position, folio, page in display_pages:
+            self.pages.item(page.id, values=(position, folio, page.title, page.revision, page.id))
         self.update_sheet_options()
         self.draw()
 
@@ -360,7 +489,7 @@ class Workbench:
             band_top, band_bottom = (y1 - band_height, y1) if mirrored else (y0, y0 + band_height)
             canvas.create_rectangle(x0, band_top, x1, band_bottom, fill=BAND, width=0)
             canvas.create_text((x0 + x1) / 2, (band_top + band_bottom) / 2,
-                               text=f"{slot.number} · {slot.page.title}", width=max(1, x1 - x0 - 8),
+                               text=f"{slot.folio} · {slot.page.title}", width=max(1, x1 - x0 - 8),
                                angle=placement.rotation, justify="center", fill="white")
             if y1 - y0 > 80:
                 canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2,
@@ -389,7 +518,13 @@ class Workbench:
             active = bool(slot.page and selected and slot.page.id == selected[0])
             canvas.create_rectangle(x, y, right, bottom, fill=PAPER if slot.page else WASH,
                                     outline=BAND, width=3 if active else 1, tags=(tag,))
-            label = f"{slot.number}\n{slot.page.title}" if slot.page else "Padding"
+            if slot.page is None:
+                label = "Padding"
+            elif slot.folio != slot.number:
+                # New reading ordinal vs. the approved folio that stays on the page.
+                label = f"read {slot.number} · print {slot.folio}\n{slot.page.title}"
+            else:
+                label = f"{slot.number}\n{slot.page.title}"
             sheet, side, panel = sources[slot.binding]
             canvas.create_text((x + right) / 2, (y + bottom) / 2, justify="center", fill=INK,
                                width=max(1, cell_width - 12),

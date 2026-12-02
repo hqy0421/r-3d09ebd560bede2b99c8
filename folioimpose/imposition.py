@@ -42,6 +42,12 @@ class Slot:
     binding: int
     number: int
     page: Page | None
+    printed: int | None = None
+
+    @property
+    def folio(self):
+        """The approved printed page number, stable across reordering."""
+        return self.printed if self.printed is not None else self.number
 
 
 @dataclass(frozen=True)
@@ -99,17 +105,33 @@ def validate_capacity(capacity):
     return capacity
 
 
-def plan(pages, stock, capacity):
+def plan(pages, stock, capacity, printed=None):
     validate_capacity(capacity)
     return tuple(
-        impose_signature(index // capacity + 1, index + 1, pages[index:index + capacity], stock, capacity)
+        impose_signature(
+            index // capacity + 1, index + 1, pages[index:index + capacity],
+            stock, capacity, printed,
+        )
         for index in range(0, len(pages), capacity)
     )
 
 
-def impose_signature(number, first, pages, stock, capacity):
+def impose_signature(number, first, pages, stock, capacity, printed=None):
+    def folio_for(index, page):
+        if page is None:
+            return None
+        if printed:
+            value = printed.get(page.id)
+            if type(value) is int and not isinstance(value, bool):
+                return value
+        return first + index
+
     slots = tuple(
-        Slot(index + 1, first + index, pages[index] if index < len(pages) else None)
+        Slot(
+            index + 1, first + index,
+            pages[index] if index < len(pages) else None,
+            folio_for(index, pages[index] if index < len(pages) else None),
+        )
         for index in range(capacity)
     )
     sheets = []

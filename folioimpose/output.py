@@ -55,7 +55,7 @@ def render_panel(placement, sheet_height):
         "0 setgray", f"/Helvetica findfont {min(w, h) * 0.041:g} scalefont setfont",
         *[f"{inset:g} {h * (0.73 - idx * 0.063):g} moveto {ps_string(line)} show"
           for idx, line in enumerate(page.lines)],
-        f"{inset:g} {inset:g} moveto {ps_string(str(placement.slot.number))} show",
+        f"{inset:g} {inset:g} moveto {ps_string(str(placement.slot.folio))} show",
         "grestore",
         f"0 setgray 0.18 setlinewidth {rect.x:g} {bottom:g} {w} {h} rectstroke",
     ]
@@ -82,6 +82,14 @@ def postscript(layout):
     return ("\n".join([*lines, "%%EOF"]) + "\n").encode("ascii")
 
 
+def manifest_placement(placement):
+    record = placement_record(placement)
+    # The printed folio is bound to the manuscript page identity and survives
+    # a block reorder; logical_page above is the current reading ordinal.
+    record["printed_page"] = placement.slot.folio
+    return record
+
+
 def manifest(job):
     signatures = []
     for signature in job.layout:
@@ -93,7 +101,8 @@ def manifest(job):
             "sheets": [
                 {
                     "number": sheet.number,
-                    **{side: [placement_record(p) for p in getattr(sheet, side)] for side in ("front", "back")},
+                    **{side: [manifest_placement(p) for p in getattr(sheet, side)]
+                       for side in ("front", "back")},
                 }
                 for sheet in signature.sheets
             ],
